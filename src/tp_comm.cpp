@@ -169,18 +169,7 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         std::fprintf(stderr, "[tp] Invalid rank %d for tp_world=%d\n", tp_rank_, tp_world_);
         return false;
     }
-    if (!load_nccl_symbols(nccl_dl_)) {
-        return false;
-    }
-
-    NcclUniqueIdRaw uid{};
     if (tp_rank_ == 0) {
-        NcclResult nr = g_nccl.get_unique_id(&uid);
-        if (nr != NCCL_SUCCESS) {
-            std::fprintf(stderr, "[tp] ncclGetUniqueId failed: %s\n", g_nccl.get_error_str(nr));
-            return false;
-        }
-
         listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ < 0) {
             std::perror("[tp] socket");
@@ -234,14 +223,6 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
             std::printf("[tp] Rank 0 accepted worker rank %d (%d/%d)\n", wrank, connected, tp_world_ - 1);
             std::fflush(stdout);
         }
-
-        // Send NCCL unique ID to every worker
-        for (int w = 0; w < tp_world_ - 1; ++w) {
-            if (!write_exact(worker_fds_[w], &uid, sizeof(uid))) {
-                std::fprintf(stderr, "[tp] Failed sending NcclUniqueId to rank %d\n", w + 1);
-                return false;
-            }
-        }
     } else {
         std::printf("[tp] Rank %d/%d connecting to master %s:%d...\n",
                     tp_rank_, tp_world_, master_addr.c_str(), master_port);
@@ -279,11 +260,35 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
         }
         set_tcp_nodelay(master_fd_);
         int32_t my_rank = tp_rank_;
-        if (!write_exact(master_fd_, &my_rank, sizeof(my_rank)) ||
-            !read_exact(master_fd_, &uid, sizeof(uid))) {
+        if (!write_exact(master_fd_, &my_rank, sizeof(my_rank))) {
             std::fprintf(stderr, "[tp] Rank %d handshake failed with master\n", tp_rank_);
             return false;
         }
+    }
+
+    rdma_mesh_ = std::make_unique<RdmaMesh>();
+    if (!rdma_mesh_->discover(tp_world_, tp_rank_, worker_fds_, master_fd_)) return false;
+    if (rdma_mesh_->ring()) {
+        if (!rdma_mesh_->init(tp_world_, tp_rank_, worker_fds_, master_fd_)) {
+            std::fprintf(stderr, "[tp] Rank %d ring initialization failed (NCCL disabled).\n", tp_rank_);
+            return false;
+        }
+        return true;
+    }
+
+    if (!load_nccl_symbols(nccl_dl_)) return false;
+    NcclUniqueIdRaw uid{};
+    if (tp_rank_ == 0) {
+        NcclResult nr = g_nccl.get_unique_id(&uid);
+        if (nr != NCCL_SUCCESS) {
+            std::fprintf(stderr, "[tp] ncclGetUniqueId failed: %s\n", g_nccl.get_error_str(nr));
+            return false;
+        }
+        for (int fd : worker_fds_) {
+            if (!write_exact(fd, &uid, sizeof(uid))) return false;
+        }
+    } else if (!read_exact(master_fd_, &uid, sizeof(uid))) {
+        return false;
     }
 
     std::printf("[tp] Rank %d/%d initializing NCCL communicator...\n", tp_rank_, tp_world_);
@@ -319,7 +324,6 @@ bool TpCommunicator::init(int tp_world, int tp_rank, const std::string& master_a
     std::fflush(stdout);
 
     // Initialize bare-metal direct ConnectX-7 Full-Mesh RDMA transport (auto-falls back to NCCL if unavailable)
-    rdma_mesh_ = std::make_unique<RdmaMesh>();
     if (!rdma_mesh_->init(tp_world_, tp_rank_, worker_fds_, master_fd_)) {
         rdma_mesh_.reset();
     }
@@ -383,7 +387,7 @@ void TpCommunicator::allreduce_bf16_inplace(void* d_buf, size_t count, cudaStrea
 
 void TpCommunicator::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream) {
     if (!active() || count == 0) return;
-    if (rdma_mesh_ && rdma_mesh_->active() && count * sizeof(float) <= rdma_mesh_->max_bytes()) {
+    if (rdma_active() && (rdma_mesh_->ring() || count * sizeof(float) <= rdma_mesh_->max_bytes())) {
         launch_rdma_allreduce_f32(rdma_mesh_->dev(), d_buf, d_buf, count, stream);
         return;
     }
@@ -397,7 +401,7 @@ void TpCommunicator::allreduce_f32_inplace(float* d_buf, size_t count, cudaStrea
 
 void TpCommunicator::broadcast_i32(int32_t* d_buf, size_t count, cudaStream_t stream) {
     if (!active() || count == 0) return;
-    if (rdma_mesh_ && rdma_mesh_->active() && count * sizeof(int32_t) <= rdma_mesh_->max_bytes() * 4) {
+    if (rdma_active() && (rdma_mesh_->ring() || count * sizeof(int32_t) <= rdma_mesh_->max_bytes() * 4)) {
         launch_rdma_broadcast_bytes(rdma_mesh_->dev(), d_buf, count * sizeof(int32_t), stream);
         return;
     }
@@ -411,7 +415,7 @@ void TpCommunicator::broadcast_i32(int32_t* d_buf, size_t count, cudaStream_t st
 
 void TpCommunicator::broadcast_bf16(void* d_buf, size_t count, cudaStream_t stream) {
     if (!active() || count == 0) return;
-    if (rdma_mesh_ && rdma_mesh_->active() && count * sizeof(__nv_bfloat16) <= rdma_mesh_->max_bytes() * 4) {
+    if (rdma_active() && (rdma_mesh_->ring() || count * sizeof(__nv_bfloat16) <= rdma_mesh_->max_bytes() * 4)) {
         launch_rdma_broadcast_bytes(rdma_mesh_->dev(), d_buf, count * sizeof(__nv_bfloat16), stream);
         return;
     }
@@ -425,6 +429,10 @@ void TpCommunicator::broadcast_bf16(void* d_buf, size_t count, cudaStream_t stre
 
 void TpCommunicator::allgather_f32(const float* d_send, float* d_recv, size_t count_per_rank, cudaStream_t stream) {
     if (!active() || count_per_rank == 0) return;
+    if (rdma_active() && rdma_mesh_->ring()) {
+        launch_rdma_allgather_u32(rdma_dev(), d_send, d_recv, count_per_rank, stream);
+        return;
+    }
     NcclResult nr = g_nccl.all_gather(d_send, d_recv, count_per_rank, NCCL_FLOAT32, nccl_comm_, stream);
     if (nr != NCCL_SUCCESS) {
         std::fprintf(stderr, "[tp] ncclAllGather(f32, %zu) failed on rank %d: %s\n",
@@ -435,6 +443,10 @@ void TpCommunicator::allgather_f32(const float* d_send, float* d_recv, size_t co
 
 void TpCommunicator::allgather_i32(const int32_t* d_send, int32_t* d_recv, size_t count_per_rank, cudaStream_t stream) {
     if (!active() || count_per_rank == 0) return;
+    if (rdma_active() && rdma_mesh_->ring()) {
+        launch_rdma_allgather_u32(rdma_dev(), d_send, d_recv, count_per_rank, stream);
+        return;
+    }
     NcclResult nr = g_nccl.all_gather(d_send, d_recv, count_per_rank, NCCL_INT32, nccl_comm_, stream);
     if (nr != NCCL_SUCCESS) {
         std::fprintf(stderr, "[tp] ncclAllGather(i32, %zu) failed on rank %d: %s\n",

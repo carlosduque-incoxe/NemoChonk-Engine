@@ -57,8 +57,8 @@ struct TpCmdHeader {
     uint32_t payload_bytes = 0; // trailing bytes (e.g. TpLaneWire[] or uint32_t page_ids[])
 };
 
-// Lightweight dynamic-dlopen NCCL 2 + CX7 TCP bootstrap/control communicator.
-// Zero compile-time dependency on libnccl-dev; loads libnccl.so.2 at runtime when tp_world > 1.
+// TCP bootstrap/control plus native RDMA and optional dynamically loaded NCCL 2.
+// Zero compile-time dependency on libnccl-dev; the switchless ring also skips dlopen.
 class TpCommunicator {
 public:
     TpCommunicator() = default;
@@ -67,20 +67,20 @@ public:
     TpCommunicator(const TpCommunicator&) = delete;
     TpCommunicator& operator=(const TpCommunicator&) = delete;
 
-    // Initialize TCP bootstrap ring + NCCL communicator across tp_world ranks.
+    // Initialize TCP and select a collective transport across tp_world ranks.
     // No-op (returns true) when tp_world <= 1.
     bool init(int tp_world, int tp_rank, const std::string& master_addr, int master_port);
     void shutdown();
 
-    bool active() const { return tp_world_ > 1 && nccl_comm_ != nullptr; }
-    bool rdma_active() const { return active() && rdma_mesh_ && rdma_mesh_->active(); }
+    bool active() const { return tp_world_ > 1 && (nccl_comm_ || rdma_active()); }
+    bool rdma_active() const { return rdma_mesh_ && rdma_mesh_->active(); }
     const RdmaDevChannel& rdma_dev() const { return rdma_mesh_->dev(); }
     size_t rdma_max_bytes() const { return rdma_mesh_ ? rdma_mesh_->max_bytes() : 0; }
     int world() const { return tp_world_; }
     int rank() const { return tp_rank_; }
     bool is_master() const { return tp_rank_ == 0; }
 
-    // GPU collectives (direct ConnectX-7 RDMA full-mesh when active, seamless NCCL fallback)
+    // GPU collectives (RDMA only on a ring, NCCL fallback on a mesh)
     void allreduce_bf16_inplace(void* d_buf, size_t count, cudaStream_t stream, bool profile_ar = true);
     void allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream);
     void broadcast_i32(int32_t* d_buf, size_t count, cudaStream_t stream);
