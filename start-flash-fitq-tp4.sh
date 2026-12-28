@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Launch NemoChonk-Flash-422B-A24B-Preview FITQ 2.0 (3.5 bpw) at TP=4 on spark5..spark8.
-# Weights (~170 GiB total, ~46 GiB/rank) are exported read-only over ConnectX-7 NFSv4.2
-# from spark5 (:2053) to spark6, spark7, and spark8.
+# Flash FITQ 2.0 TP=4. The shared launcher discovers switched and switchless
+# fabrics. On a ring, TCP control and optional NFS use the management LAN.
 # Defaults: FP8 KV+Idx cache, 1M context, 5.96M pooled KV tokens (23296 pages), 16 concurrent slots.
 set -euo pipefail
 
