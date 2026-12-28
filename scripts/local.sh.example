@@ -23,3 +23,12 @@
 # HTTP_TIMEOUT=30
 # SMOKE_TEST=1
 # ANIM_FRAMES=50             # Set NO_ANIM=1 to skip animation, NO_COLOR=1 for plain output
+
+# Flash TP=4. Set WORKER1, WORKER2, WORKER3 to the SSH targets on your LAN.
+# NC_RDMA_TOPO=auto          # auto | mesh | ring. Leave NC_RDMA_MESH enabled.
+# MASTER_ADDR=              # Empty selects rank 0's management IPv4 on a ring.
+# MASTER_PORT=29591
+# NFS_SERVER=               # Empty uses the management LAN on a ring.
+# WORKER_WEIGHTS=nfs        # Set to check for existing worker-local copies.
+# WORKER_MODEL_DIR=         # Defaults to MODEL_DIR.
+# NC_RDMA_PROXY_CPU=5       # Dedicated CPU for local posts and forwarding.
