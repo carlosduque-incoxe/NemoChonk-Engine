@@ -241,12 +241,35 @@ Flash runs across DGX Sparks connected via **ConnectX-7 RoCE v2**. Rank 0 (`HEAD
 
 ### 1. Configure your cluster (`scripts/local.sh`)
 
-Copy the gitignored example config and set your hostnames, RDMA master/NFS IP, and port:
+Copy the example into the gitignored local config. Set your SSH targets and any address or port overrides.
 
 ```bash
 cp scripts/local.sh.example scripts/local.sh
 # Edit HEAD_HOST, WORKER1, WORKER2, WORKER3, MASTER_ADDR, NFS_SERVER, PORT
 ```
+
+#### Switchless four-node ring
+
+Connect each Spark to two neighbors. Use one IPv4 /24 per RoCE v2 link, with a separate shared management LAN for SSH and TCP control. Rank order can differ from cable order. The launcher checks the subnet graph and the engine pairs ports from their exchanged IPv4 GIDs. Two rails per neighbor are supported. If an edge has a single rail, the entire ring uses one rail per neighbor.
+
+Set `WORKER1`, `WORKER2`, and `WORKER3` to the workers' management SSH targets. Leave `MASTER_ADDR` unset for automatic selection or set it to rank 0's management IPv4 address. The read-only NFS export defaults to this address on a ring. For existing local copies, set `WORKER_WEIGHTS=check` and `WORKER_MODEL_DIR` to the checkpoint directory on each worker.
+
+```bash
+DRY_RUN=1 ./start-flash-fitq-tp4.sh
+./start-flash-fitq-tp4.sh
+```
+
+`NC_RDMA_TOPO=auto` is the default. Use `ring` to require a four-cycle or `mesh` for the switched path. Both Flash TP=4 launchers use the same discovery. Keep native RDMA enabled (remove any old `NC_RDMA_MESH=0` override). Ring mode requires an engine built with the libibverbs development headers, access to the RoCE devices and sufficient locked memory. It skips NCCL and fails startup if RDMA initialization fails. Look for `Ring RDMA ACTIVE` and `rdma_mesh=1` in the logs. Switched TP=4 and TP=2 retain the NCCL fallback.
+
+To test the ring without weights, build with CUDA 13 and libibverbs, then run one process on each node. Set `MASTER_ADDR` to the same management IPv4 address and `RANK` to a distinct integer from 0 through 3 in each shell. Use a free TCP port.
+
+```bash
+make -j4 TARGET=spark build/test_rdma_ring
+NC_TP_WORLD=4 NC_TP_RANK="${RANK}" NC_TP_MASTER="${MASTER_ADDR}" NC_TP_MASTER_PORT=29591 \
+  NC_RDMA_TOPO=ring ./build/test_rdma_ring
+```
+
+Rank 0 reports average latency and logical payload GB/s (per-rank contribution for gather, per-destination shard for reduce-scatter). The test checks the collective data, transmit bank reuse, and CUDA graph replay. `make test-host` runs the topology and launcher tests without CUDA or network access.
 
 ### 2. Launch (TP=4 lossless is the default; weights auto-download if missing)
 
