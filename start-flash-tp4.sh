@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# Start (or manage) mistralai/NemoChonk-Flash-422B-A24B-Preview in TP=4 across
-# spark5 (rank 0, API + NFS-Ganesha server) and spark6..spark8 (ranks 1..3, NFS).
-#
-# Weights live once on spark5 (~/models/hf/NemoChonk-Flash-422B-A24B-Preview) and
-# are exported read-only over ConnectX-7 via userspace NFSv4.2 (NFS-Ganesha, no host
-# sudo). spark6..spark8 mount the export via rootless Docker NFSv4.2 local volumes
-# inside a thin CUDA 13 + NCCL 2 + RDMA/RoCE runtime container (docker/Dockerfile.tp4),
-# with the compiled build/nemochonk_engine binary synced directly (<1s per rebuild).
+# Start or manage NemoChonk Flash TP=4. Rank 0 serves the API and optionally
+# exports weights over read-only NFSv4.2. The switched mesh uses ConnectX-7
+# for NFS. On a switchless ring, NFS and TCP control use the management LAN.
+# Set WORKER_WEIGHTS=check to mount existing local copies on each worker.
 #
 # Usage:
 #   ./start-flash-tp4.sh                    Start TP=4 lossless (default)
@@ -26,8 +22,8 @@
 #   DERISKED=0|1   (0: mistralai/NemoChonk-Flash-422B-A24B-Preview,
 #                   1: Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked)
 #   MODEL_DIR=~/models/hf/NemoChonk-Flash-422B-A24B-Preview
-#   WORKER1=spark6 WORKER2=spark7 WORKER3=spark8
-#   MASTER_ADDR=10.80.0.5 MASTER_PORT=29591 NCCL_PORT=29592
+#   WORKER1, WORKER2, WORKER3 are SSH targets. MASTER_ADDR overrides automatic selection.
+#   NC_RDMA_TOPO=auto|mesh|ring MASTER_PORT=29591 NCCL_PORT=29592
 #   NFS_PORT=2052 NFS_DOCKER=auto WORKER_WEIGHTS=nfs
 #   HOST=0.0.0.0 PORT=8888 MAX_SEQ_LEN=1048576 MAX_SLOTS=16 HTTP_WORKERS=2 MTP_STEPS=3
 #   GDP_QUANT=mxfp8 TRUNK_QUANT=mxfp8 LM_HEAD_QUANT=mxfp8
@@ -335,13 +331,10 @@ if command -v systemd-run >/dev/null 2>&1 && [[ "$(systemctl --user is-system-ru
   USE_SYSTEMD=1
 fi
 
-# Engine CLI arguments (TP=4 contract for nemochonk_engine):
-#   Rank 0: --model-dir /model --tp 4 --rank 0 --master 10.80.0.5 --master-port 29591 ... --serve-socket <SOCK_PATH>
-#   Rank i: --model-dir /model --tp 4 --rank i --master 10.80.0.5 --master-port 29591 ...
+# Resolve --master after discovery for both the preview and real containers.
 COMMON_ENGINE_ARGS=(
   --model-dir "${MODEL_MOUNT}"
   --tp "${TP}"
-  --master "${MASTER_ADDR}"
   --master-port "${MASTER_PORT}"
   --gdp-quant "${GDP_QUANT}"
   --trunk-quant "${TRUNK_QUANT}"
@@ -435,6 +428,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   log "DRY_RUN=1: probing cluster topology & printing resolved TP=${TP} launch plan (no changes made)..."
   tp4_probe_workers
   tp4_detect_links
+  COMMON_ENGINE_ARGS+=(--master "${MASTER_ADDR}")
   tp4_check_memory "${MEM_NEED_GIB}"
   tp4_ensure_nfs_export
   tp4_prepare_worker_weights "tekken.json"
@@ -528,6 +522,7 @@ NC_HOLDING_LOCK=1 ARCHIVE_ON_STOP=0 "${ROOT}/stop-flash-tp4.sh" >/dev/null 2>&1 
 # 4. Probe workers, discover ConnectX-7 RoCE fabric, check RAM
 tp4_probe_workers
 tp4_detect_links
+COMMON_ENGINE_ARGS+=(--master "${MASTER_ADDR}")
 tp4_check_memory "${MEM_NEED_GIB}"
 
 # 5. Start/verify NFS-Ganesha sidecar on spark5 + rootless Docker NFS volumes on spark6..spark8
