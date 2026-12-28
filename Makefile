@@ -62,7 +62,7 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_rdma_topology
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
@@ -104,11 +104,18 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/test_rdma_ring.o: tests/test_rdma_ring.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/test_rdma_ring: $(BUILD_DIR)/test_rdma_ring.o $(BUILD_DIR)/k_rdma_collectives.o $(TP_OBJ) $(RDMA_OBJ)
+	$(NVCC) $(GENCODE) $^ -o $@ -lcuda -lpthread -ldl $(RDMA_LIBS)
+
 $(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)
 	@set -e; for t in $^; do echo "$$t"; ./$$t; done
+	@bash tests/test_tp4_links.sh
 
 test: test-host $(BUILD_DIR)/test_kernels
 	./$(BUILD_DIR)/test_kernels
