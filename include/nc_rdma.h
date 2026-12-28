@@ -82,9 +82,10 @@ public:
     RdmaMesh(const RdmaMesh&) = delete;
     RdmaMesh& operator=(const RdmaMesh&) = delete;
 
-    // Unanimous collective bootstrap of full-mesh ConnectX-7 RC QPs using TpCommunicator's TCP sockets.
-    // Either ALL ranks activate RDMA together after passing single-rail, dual-rail, and gather-to-root
-    // self-tests, or ALL ranks fall back cleanly to NCCL together (never deadlocks on partial failure).
+    // Agree on the topology over TCP before loading NCCL. Ring bootstrap is
+    // RDMA-only and must fail collectively if a neighbor cannot be reached.
+    bool discover(int world, int rank, const std::vector<int>& worker_fds, int master_fd);
+    bool ring() const;
     bool init(int world, int rank, const std::vector<int>& worker_fds, int master_fd);
     void shutdown();
 
@@ -545,6 +546,10 @@ void launch_rdma_coalesced_allreduce_bf16(
     __nv_bfloat16* b_io,
     size_t count_b,
     cudaStream_t stream);
+
+void launch_rdma_allgather_u32(
+    const RdmaDevChannel& ch, const void* in, void* out,
+    size_t count_per_rank, cudaStream_t stream);
 
 void launch_rdma_allreduce_f32(
     const RdmaDevChannel& ch,

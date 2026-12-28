@@ -1329,6 +1329,29 @@ __global__ void __launch_bounds__(256) rdma_dsa_topk_ag_unpack_kernel(
     }
 }
 
+// Rank-major generic AllGather. Preserve FP32 and int32 bit patterns and
+// the full destination stride when a rank contributes more than one slot.
+__global__ void __launch_bounds__(256) rdma_allgather_u32_kernel(
+    RdmaDevChannel ch, const uint32_t* in, uint32_t* out, size_t pitch, uint32_t count)
+{
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const uint32_t bytes = count * sizeof(uint32_t);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t step = gridDim.x * blockDim.x;
+    auto* local = reinterpret_cast<uint32_t*>(ch.src[slot][ch.rank]);
+    for (uint32_t i = tid; i < count; i += step) local[i] = in[i];
+    rdma_post_grid(ch, s, bytes);
+    rdma_wait_all(ch, s, ch.num_rails >= 2 && bytes >= ch.dual_rail_bytes);
+    for (int k = 0; k < ch.world; ++k) {
+        const auto* src = reinterpret_cast<const uint32_t*>(ch.src[slot][k]);
+        for (uint32_t i = tid; i < count; i += step) {
+            out[k * pitch + i] = k == ch.rank ? local[i] : rdma_ld_cv32b(src + i);
+        }
+    }
+    rdma_finish_grid(ch, s);
+}
+
 // ============================================================================
 // 2. Standalone Direct-RDMA FP32 AllReduce Kernel (UB-free for in == out)
 // ============================================================================
@@ -6697,6 +6720,19 @@ void launch_test_rdma_pipe_reduce_wide(
             nullptr, nullptr, nullptr,
             row_base, owned_base, q_rows, T, D, num_streams, eps,
             rs_seq_off, ag_seq_off, post_ag_now);
+    }
+}
+
+void launch_rdma_allgather_u32(
+    const RdmaDevChannel& ch, const void* in, void* out,
+    size_t count_per_rank, cudaStream_t stream)
+{
+    const size_t cap = ch.cap / sizeof(uint32_t);
+    for (size_t off = 0; off < count_per_rank; off += cap) {
+        const uint32_t count = static_cast<uint32_t>(std::min(cap, count_per_rank - off));
+        rdma_allgather_u32_kernel<<<count <= 4096 ? 1 : 32, 256, 0, stream>>>(
+            ch, static_cast<const uint32_t*>(in) + off, static_cast<uint32_t*>(out) + off,
+            count_per_rank, count);
     }
 }
 

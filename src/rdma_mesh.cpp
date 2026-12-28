@@ -1,5 +1,7 @@
 #include "nc_rdma.h"
+#include "nc_rdma_topology.h"
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -19,6 +21,7 @@
 
 #ifdef NC_HAVE_IBVERBS
 #include <infiniband/verbs.h>
+#include "rdma_ring.h"
 #endif
 
 namespace nc {
@@ -190,6 +193,8 @@ struct SlabLayout {
 };
 
 #ifdef NC_HAVE_IBVERBS
+constexpr int MAX_LINKS = 2 * RDMA_MAX_RAILS;
+
 struct RailWire {
     uint32_t rkey = 0;
     uint32_t psn  = 0;
@@ -279,6 +284,9 @@ std::vector<std::string> parse_hca_list_env() {
 
 struct RdmaMesh::Impl {
     bool active    = false;
+    rdma::Ring ring{};
+    std::vector<std::string> ring_devices;
+    uint32_t dual_bytes = RDMA_DUAL_RAIL_BYTES;
     int  world     = 1;
     int  rank      = 0;
     int  num_rails = 0;
@@ -289,9 +297,16 @@ struct RdmaMesh::Impl {
 
     std::atomic<bool> stop{false};
     std::thread       proxy_thread;
+    // Borrowed TCP sockets remain open until TpCommunicator tears down RDMA.
+    std::vector<int> workers;
+    int master = -1;
+    bool drain = false;
 
 #ifdef NC_HAVE_IBVERBS
-    RailState rails[RDMA_MAX_RAILS]{};
+    RailState rails[MAX_LINKS]{};
+    rdma::Inventory inventory{};
+    int links() const { return ring.rails ? 2 * num_rails : num_rails; }
+    int neighbor(int link) const { return ring.peer[rank][link / num_rails]; }
     uint32_t  signaled_pending[RDMA_MAX_RAILS]{};
     uint64_t  rs_sig_seq[2]{0ULL, 0ULL};
     uint32_t  rs_sig_rem[2]{0u, 0u};
@@ -323,8 +338,8 @@ struct RdmaMesh::Impl {
     }
 
     void close_rails() {
-        for (int r = 0; r < RDMA_MAX_RAILS; ++r) {
-            if (rails[r].cq) poll_cq(r);
+        for (int r = 0; r < MAX_LINKS; ++r) {
+            if (!ring.rails && rails[r].cq) poll_cq(r);
             for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
                 if (rails[r].qp[p]) { ibv_destroy_qp(rails[r].qp[p]); rails[r].qp[p] = nullptr; }
             }
@@ -429,6 +444,22 @@ struct RdmaMesh::Impl {
             CPU_ZERO(&set);
             CPU_SET(pin_cpu, &set);
             pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
+
+        if (ring.rails) {
+            auto* storage = reinterpret_cast<rdma::RelayStorage*>(static_cast<uint8_t*>(slab.ptr) + layout.total);
+            rdma::RingProxy proxy(dev, *storage, ring);
+            for (int i = 0; i < links(); ++i) {
+                RailState& rs = rails[i];
+                int p = neighbor(i);
+                proxy.queue[i / num_rails][i % num_rails].init(
+                    rs.qp[p], rs.cq, slab.ptr, rs.peer_base[p], rs.mr->lkey, rs.peer_rkey[p]);
+            }
+            while (!stop.load(std::memory_order_acquire)) proxy.progress();
+            if (drain) {
+                while (!proxy.drained()) proxy.progress();
+            }
+            return;
         }
 
         static const bool env_peer_stripe = []() {
@@ -618,13 +649,100 @@ RdmaMesh::~RdmaMesh() { shutdown(); }
 bool RdmaMesh::active() const { return impl_ && impl_->active; }
 const RdmaDevChannel& RdmaMesh::dev() const { return impl_->dev; }
 
+bool RdmaMesh::ring() const { return impl_->ring.rails != 0; }
+
+bool RdmaMesh::discover(int world, int rank, const std::vector<int>& worker_fds, int master_fd) {
+    const char* mode = std::getenv("NC_RDMA_TOPO");
+    if (!mode || !*mode) mode = "auto";
+    const bool automatic = !std::strcmp(mode, "auto");
+    const bool mesh = !std::strcmp(mode, "mesh");
+    const bool required = !std::strcmp(mode, "ring");
+    if (const char* e = std::getenv("NC_RDMA_DUAL_RAIL_BYTES")) {
+        int v = std::atoi(e);
+        if (v >= 4096) impl_->dual_bytes = static_cast<uint32_t>(v);
+    }
+
+    struct Probe {
+        rdma::Inventory devices;
+        uint32_t dual_bytes;
+        bool mesh, required, valid;
+    };
+    Probe local{{}, impl_->dual_bytes, mesh, required, automatic || mesh || required};
+#ifdef NC_HAVE_IBVERBS
+    const char* enabled = std::getenv("NC_RDMA_MESH");
+    if (world == 4 && !mesh && (!enabled || std::atoi(enabled))) {
+        int count = 0;
+        ibv_device** list = ibv_get_device_list(&count);
+        const char* gid = std::getenv("NCCL_IB_GID_INDEX");
+        for (int i = 0; list && i < count; ++i) {
+            ibv_context* ctx = ibv_open_device(list[i]);
+            if (!ctx) continue;
+            ibv_port_attr port{};
+            uint8_t raw[16];
+            bool ok = ibv_query_port(ctx, 1, &port) == 0 && port.state == IBV_PORT_ACTIVE &&
+                      find_rocev2_ipv4_gid(ctx, gid ? std::atoi(gid) : 3, port.gid_tbl_len, raw) >= 0;
+            ibv_close_device(ctx);
+            if (!ok) continue;
+            size_t index = impl_->ring_devices.size();
+            if (index == local.devices.ip.size()) break;
+            local.devices.ip[index] = (uint32_t(raw[12]) << 24) | (uint32_t(raw[13]) << 16) |
+                                      (uint32_t(raw[14]) << 8) | raw[15];
+            impl_->ring_devices.emplace_back(ibv_get_device_name(list[i]));
+        }
+        if (list) ibv_free_device_list(list);
+        impl_->inventory = local.devices;
+    }
+#endif
+    std::vector<Probe> all;
+    if (!tcp_allgather(world, rank, worker_fds, master_fd, local, all)) return false;
+    rdma::Inventory nodes[4]{};
+    for (int p = 0; p < world; ++p) {
+        const auto& probe = all[p];
+        if (!probe.valid || probe.mesh != mesh || probe.required != required) {
+            std::fprintf(stderr, "[rdma] Set NC_RDMA_TOPO=auto|mesh|ring consistently on all ranks.\n");
+            return false;
+        }
+        if (world == 4) nodes[p] = probe.devices;
+    }
+    if (world == 4 && !mesh) impl_->ring = rdma::find_ring(nodes);
+    if (required && !ring()) {
+        std::fprintf(stderr, "[rdma] Ring requires four RDMA-enabled ranks with two RoCE v2 /24 neighbors each.\n");
+        return false;
+    }
+    if (ring()) {
+        for (const auto& probe : all) {
+            if (probe.dual_bytes != local.dual_bytes) {
+                std::fprintf(stderr, "[rdma] Inconsistent NC_RDMA_DUAL_RAIL_BYTES on ring.\n");
+                return false;
+            }
+        }
+        for (int d = 0; d < 2; ++d) {
+            const int* devices = impl_->ring.device[rank][d];
+            std::printf("[rdma] Rank %d ring -> %d via %s%s%s (NCCL disabled)\n",
+                        rank, impl_->ring.peer[rank][d], impl_->ring_devices[devices[0]].c_str(),
+                        impl_->ring.rails == 2 ? "+" : "",
+                        impl_->ring.rails == 2 ? impl_->ring_devices[devices[1]].c_str() : "");
+        }
+    }
+    return true;
+}
+
 void RdmaMesh::shutdown() {
     if (!impl_) return;
     // Drain GPU work before tearing down proxy & MRs so no in-flight GPU kernel hangs on RDMA flags.
     if (impl_->proxy_thread.joinable()) {
-        cudaDeviceSynchronize();
+        bool synced = cudaDeviceSynchronize() == cudaSuccess;
+        // A rank can finish its last GPU collective while a peer still
+        // needs it to relay a payload or ACK. Keep all proxies live until
+        // every GPU is done, then drain before anyone destroys a QP.
+        if (ring() && (!impl_->workers.empty() || impl_->master >= 0)) {
+            impl_->drain = tcp_unanimous_ok(impl_->world, impl_->rank, impl_->workers, impl_->master, synced);
+        }
         impl_->stop.store(true, std::memory_order_release);
         impl_->proxy_thread.join();
+        if (impl_->drain) {
+            tcp_unanimous_ok(impl_->world, impl_->rank, impl_->workers, impl_->master, true);
+        }
     }
 #ifdef NC_HAVE_IBVERBS
     impl_->close_rails();
@@ -659,19 +777,33 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     impl_->rank  = rank;
 
     // State 1: Allocate HOST_NUMA unified slab & vote unanimously
-    bool slab_ok = alloc_host_numa_slab(impl_->layout.total, impl_->slab);
+    size_t bytes = impl_->layout.total;
+    if (ring()) bytes += sizeof(rdma::RelayStorage);
+    bool slab_ok = alloc_host_numa_slab(bytes, impl_->slab);
     if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, slab_ok)) {
-        if (rank == 0) std::fprintf(stderr, "[rdma] HOST_NUMA slab allocation failed on >=1 rank, falling back to NCCL.\n");
+        if (rank == 0) std::fprintf(stderr, "[rdma] HOST_NUMA slab allocation failed on >=1 rank.\n");
         free_host_numa_slab(impl_->slab);
         return false;
     }
 
-    // State 2: Discover up to 2 active ConnectX-7 RoCE v2 HCAs & create QPs
+    // State 2: Open up to two HCAs per direction and create peer RC QPs.
     int num_devs = 0;
     ibv_device** dev_list = ibv_get_device_list(&num_devs);
     int pref_gid = 3;
     if (const char* ge = std::getenv("NCCL_IB_GID_INDEX")) pref_gid = std::atoi(ge);
-    std::vector<std::string> wanted = parse_hca_list_env();
+    std::vector<std::string> wanted;
+    const int target = ring() ? 2 * impl_->ring.rails : RDMA_MAX_RAILS;
+    if (ring()) {
+        impl_->num_rails = impl_->ring.rails;
+        for (int d = 0; d < 2; ++d) {
+            for (int r = 0; r < impl_->num_rails; ++r) {
+                int index = impl_->ring.device[rank][d][r];
+                wanted.push_back(impl_->ring_devices[index]);
+            }
+        }
+    } else {
+        wanted = parse_hca_list_env();
+    }
 
     std::vector<ibv_device*> devs;
     if (dev_list && num_devs > 0) {
@@ -683,22 +815,22 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                         break;
                     }
                 }
-                if (devs.size() == RDMA_MAX_RAILS) break;
+                if (static_cast<int>(devs.size()) == target) break;
             }
         }
-        if (devs.empty()) {
+        if (devs.empty() && !ring()) {
             for (int i = 0; i < num_devs && devs.size() < RDMA_MAX_RAILS; ++i) {
                 devs.push_back(dev_list[i]);
             }
         }
     }
 
-    PeerWire my_wire{};
+    PeerWire my_wire{}, reverse_wire{};
     my_wire.base_va = reinterpret_cast<uint64_t>(impl_->slab.ptr);
 
     int opened_rails = 0;
     for (ibv_device* d : devs) {
-        if (opened_rails >= RDMA_MAX_RAILS) break;
+        if (opened_rails >= target) break;
         RailState& rs = impl_->rails[opened_rails];
         rs.dev_name = ibv_get_device_name(d);
         rs.ctx = ibv_open_device(d);
@@ -713,6 +845,12 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         if (rs.gid_index < 0) {
             ibv_close_device(rs.ctx); rs.ctx = nullptr;
             continue;
+        }
+        if (ring()) {
+            int index = impl_->ring.device[rank][opened_rails / impl_->num_rails][opened_rails % impl_->num_rails];
+            uint32_t ip = htonl(impl_->inventory.ip[index]);
+            if (rs.dev_name != wanted[opened_rails] ||
+                std::memcmp(rs.local_gid + 12, &ip, 4) != 0) break;
         }
         rs.mtu = pa.active_mtu;
         rs.pd = ibv_alloc_pd(rs.ctx);
@@ -753,10 +891,13 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
             continue;
         }
 
+        const bool reverse = ring() && opened_rails >= impl_->num_rails;
+        RailWire& wire = reverse ? reverse_wire.rails[opened_rails - impl_->num_rails]
+                                 : my_wire.rails[opened_rails];
         rs.psn = static_cast<uint32_t>((0x135724u + rank * 97 + opened_rails * 13) & 0xffffffu);
         bool qps_ok = true;
         for (int p = 0; p < world; ++p) {
-            if (p == rank) continue;
+            if (p == rank || (ring() && p != impl_->neighbor(opened_rails))) continue;
             uint32_t got_inline = 0u;
             if (rs.parent_pd) {
                 ibv_qp_init_attr_ex qia_ex{};
@@ -764,7 +905,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                 qia_ex.recv_cq = rs.cq;
                 qia_ex.qp_type = IBV_QPT_RC;
                 qia_ex.sq_sig_all = 0;
-                qia_ex.cap.max_send_wr     = 512;
+                qia_ex.cap.max_send_wr     = rdma::SQ_DEPTH;
                 qia_ex.cap.max_recv_wr     = 16;
                 qia_ex.cap.max_send_sge    = 2;
                 qia_ex.cap.max_recv_sge    = 1;
@@ -780,7 +921,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                 qia.recv_cq = rs.cq;
                 qia.qp_type = IBV_QPT_RC;
                 qia.sq_sig_all = 0;
-                qia.cap.max_send_wr     = 512;
+                qia.cap.max_send_wr     = rdma::SQ_DEPTH;
                 qia.cap.max_recv_wr     = 16;
                 qia.cap.max_send_sge    = 2;
                 qia.cap.max_recv_sge    = 1;
@@ -788,7 +929,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                 rs.qp[p] = ibv_create_qp(rs.pd, &qia);
                 if (rs.qp[p]) got_inline = qia.cap.max_inline_data;
             }
-            if (!rs.qp[p]) { qps_ok = false; break; }
+            if (!rs.qp[p] || (ring() && got_inline < sizeof(uint64_t))) { qps_ok = false; break; }
             rs.max_inline = (rs.max_inline == 0) ? got_inline : std::min(rs.max_inline, got_inline);
 
             ibv_qp_attr at{};
@@ -800,7 +941,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                 qps_ok = false;
                 break;
             }
-            my_wire.rails[opened_rails].qpn[p] = rs.qp[p]->qp_num;
+            wire.qpn[p] = rs.qp[p]->qp_num;
         }
         if (!qps_ok) {
             for (int p = 0; p < world; ++p) if (rs.qp[p]) ibv_destroy_qp(rs.qp[p]);
@@ -814,20 +955,22 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
             continue;
         }
 
-        my_wire.rails[opened_rails].rkey = rs.mr->rkey;
-        my_wire.rails[opened_rails].psn  = rs.psn;
-        my_wire.rails[opened_rails].mtu  = static_cast<uint32_t>(rs.mtu);
-        std::memcpy(my_wire.rails[opened_rails].gid, rs.local_gid, 16);
+        wire.rkey = rs.mr->rkey;
+        wire.psn  = rs.psn;
+        wire.mtu  = static_cast<uint32_t>(rs.mtu);
+        std::memcpy(wire.gid, rs.local_gid, 16);
         opened_rails++;
     }
     if (dev_list) ibv_free_device_list(dev_list);
 
-    my_wire.num_rails = static_cast<uint32_t>(opened_rails);
-    my_wire.ok        = (opened_rails > 0) ? 1u : 0u;
+    my_wire.num_rails = static_cast<uint32_t>(ring() ? impl_->ring.rails : opened_rails);
+    my_wire.ok        = ring() ? (opened_rails == target) : (opened_rails > 0);
 
-    // State 3: Exchange full-mesh QP/MR metadata & verify unanimous rail availability
-    std::vector<PeerWire> all_wires;
-    if (!tcp_allgather(world, rank, worker_fds, master_fd, my_wire, all_wires)) {
+    // State 3: Keep the mesh wire format. A ring exchanges one additional
+    // set of QP/MR attributes for the reverse direction on the same slab.
+    std::vector<PeerWire> all_wires, reverse_wires;
+    if (!tcp_allgather(world, rank, worker_fds, master_fd, my_wire, all_wires) ||
+        (ring() && !tcp_allgather(world, rank, worker_fds, master_fd, reverse_wire, reverse_wires))) {
         impl_->close_rails();
         free_host_numa_slab(impl_->slab);
         return false;
@@ -851,12 +994,15 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
 
     // State 4: Transition every peer QP to RTR -> RTS & allocate GPU barrier/seq words, then vote unanimously
     bool connect_ok = true;
-    for (int r = 0; r < common_rails && connect_ok; ++r) {
+    for (int r = 0; r < impl_->links() && connect_ok; ++r) {
         RailState& rs = impl_->rails[r];
         for (int p = 0; p < world; ++p) {
-            if (p == rank) continue;
+            if (p == rank || (ring() && p != impl_->neighbor(r))) continue;
             const PeerWire& pw = all_wires[static_cast<size_t>(p)];
-            const RailWire& pr = pw.rails[r];
+            // The far end of a clockwise cable is the peer's counterclockwise
+            // interface. Within both groups discovery sorted by the same subnet.
+            const RailWire& pr = (ring() && r < common_rails) ? reverse_wires[p].rails[r]
+                                                             : pw.rails[r % common_rails];
             rs.peer_rkey[p] = pr.rkey;
             rs.peer_base[p] = pw.base_va;
 
@@ -924,11 +1070,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     impl_->dev.world     = world;
     impl_->dev.num_rails = common_rails;
     impl_->dev.cap       = static_cast<uint32_t>(impl_->layout.cap);
-    impl_->dev.dual_rail_bytes = RDMA_DUAL_RAIL_BYTES;
-    if (const char* e = std::getenv("NC_RDMA_DUAL_RAIL_BYTES")) {
-        int v = std::atoi(e);
-        if (v >= 4096) impl_->dev.dual_rail_bytes = static_cast<uint32_t>(v);
-    }
+    impl_->dev.dual_rail_bytes = impl_->dual_bytes;
     for (int s = 0; s < RDMA_SLOTS; ++s) {
         impl_->dev.post[s] = reinterpret_cast<RdmaFlag*>(base + impl_->layout.post_off(s));
         for (int p = 0; p < RDMA_MAX_RANKS; ++p) {
@@ -945,7 +1087,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
             impl_->dev.rs_tx[b][p] = base + impl_->layout.rs_tx_off(b, p);
         }
     }
-    impl_->init_wr_templates();
+    if (!ring()) impl_->init_wr_templates();
 
     // State 5: Start CPU RDMA proxy thread & barrier before running self-tests
     impl_->stop.store(false, std::memory_order_release);
@@ -953,6 +1095,11 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     if (!tcp_unanimous_ok(world, rank, worker_fds, master_fd, true)) {
         shutdown();
         return false;
+    }
+
+    if (ring()) {
+        impl_->workers = worker_fds;
+        impl_->master = master_fd;
     }
 
     // State 6: Exhaustive Self-Tests across ALL paths:
@@ -978,7 +1125,13 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
     }
 
-    if (test_ok) {
+    // A failed rank-local check or allocation must not leave the other
+    // ring GPUs waiting in the next test. Mesh keeps its existing bootstrap.
+    auto proceed = [&](bool ok) {
+        return ring() ? tcp_unanimous_ok(world, rank, worker_fds, master_fd, ok) : ok;
+    };
+    auto allocation_failed = [&](bool failed) { return !proceed(!failed); };
+    if (proceed(test_ok)) {
         // Patterned input: val[i] = (rank + 1) + 0.125 * (i % 7) -> deterministic, exact in BF16!
         std::vector<__nv_bfloat16> h_in(n_dual), h_out(n_dual);
         for (size_t i = 0; i < n_dual; ++i) {
@@ -1005,6 +1158,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (b) Dual-rail 128 KiB
+        test_ok = proceed(test_ok);
         if (test_ok) {
             launch_rdma_allreduce_bf16(impl_->dev, d_in, d_out, n_dual, st);
             if (cudaStreamSynchronize(st) != cudaSuccess) test_ok = false;
@@ -1025,7 +1179,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (c) Gather-to-Root FP32 (dual-rail, verifies root ACK slot reclamation too!)
-        if (test_ok) {
+        if (proceed(test_ok)) {
             std::vector<float> h_gin(static_cast<size_t>(g_rows) * g_cols);
             for (int r = 0; r < g_rows; ++r) {
                 for (int c = 0; c < g_cols; ++c) {
@@ -1057,7 +1211,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (d) Direct-RDMA Broadcast (single-rail 11 KiB + dual-rail 128 KiB, verifies worker ACK too!)
-        if (test_ok) {
+        if (proceed(test_ok)) {
             std::vector<uint32_t> h_bcast(n_dual / 2); // 128 KiB
             for (size_t i = 0; i < h_bcast.size(); ++i) {
                 h_bcast[i] = (rank == 0) ? (0xA5000000u ^ static_cast<uint32_t>(i * 2654435761u)) : 0u;
@@ -1082,12 +1236,12 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (e) Distributed Sharded FP32 Argmax (2 rows x 16384 cols/rank -> exact global winner!)
-        if (test_ok) {
+        if (proceed(test_ok)) {
             float* d_tv = nullptr;
             int32_t *d_ti = nullptr, *d_am = nullptr;
-            if (cudaMalloc(&d_tv, g_rows * 32 * sizeof(float)) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_tv, g_rows * 32 * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_ti, g_rows * 32 * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&d_am, g_rows * sizeof(int32_t)) != cudaSuccess) {
+                cudaMalloc(&d_am, g_rows * sizeof(int32_t)) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<float> h_am_in(static_cast<size_t>(g_rows) * g_cols, -5.0f);
@@ -1118,11 +1272,11 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (f) Dual-Rail Reduce-Scatter + AllGather (24 MiB BF16 -> exercises 3 full 2-in-flight 4 MiB pairs!)
-        if (test_ok) {
+        if (proceed(test_ok)) {
             const size_t n_rsag = 12ULL * 1024ULL * 1024ULL; // 24 MiB = 6 x 4 MiB macro-chunks (3 full pairs!)
             __nv_bfloat16 *d_rin = nullptr, *d_rout = nullptr;
-            if (cudaMalloc(&d_rin,  n_rsag * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_rout, n_rsag * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            if (allocation_failed(cudaMalloc(&d_rin,  n_rsag * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_rout, n_rsag * sizeof(__nv_bfloat16)) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<__nv_bfloat16> h_rin(n_rsag), h_rout(n_rsag);
@@ -1155,14 +1309,14 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (g) Split Post+Wait/Unpack Sharded MoE Projections (T=4, L=1536, E=512 -> 384 BF16 + 128 FP32/rank)
-        if (test_ok && (1536 % world == 0) && (512 % world == 0)) {
+        if (proceed(test_ok) && (1536 % world == 0) && (512 % world == 0)) {
             const int T_mp = 4, L_loc = 1536 / world, E_loc = 512 / world;
             __nv_bfloat16 *d_lat_loc = nullptr, *d_lat_full = nullptr;
             float *d_rtr_loc = nullptr, *d_rtr_full = nullptr;
-            if (cudaMalloc(&d_lat_loc,  static_cast<size_t>(T_mp) * L_loc * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_lat_loc,  static_cast<size_t>(T_mp) * L_loc * sizeof(__nv_bfloat16)) != cudaSuccess ||
                 cudaMalloc(&d_lat_full, static_cast<size_t>(T_mp) * 1536 * sizeof(__nv_bfloat16)) != cudaSuccess ||
                 cudaMalloc(&d_rtr_loc,  static_cast<size_t>(T_mp) * E_loc * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_rtr_full, static_cast<size_t>(T_mp) * 512 * sizeof(float)) != cudaSuccess) {
+                cudaMalloc(&d_rtr_full, static_cast<size_t>(T_mp) * 512 * sizeof(float)) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<__nv_bfloat16> h_ll(static_cast<size_t>(T_mp) * L_loc);
@@ -1212,14 +1366,14 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (h) Fused MTP AR + Sharded AG + add2_rmsnorm (T=4, D=5632 -> 1408/rank)
-        if (test_ok && (5632 % (world * 8) == 0)) {
+        if (proceed(test_ok) && (5632 % (world * 8) == 0)) {
             const int T_m = 4, D_m = 5632, D_loc = D_m / world;
             __nv_bfloat16 *d_sh = nullptr, *d_rt = nullptr, *d_res = nullptr, *d_w = nullptr, *d_o = nullptr;
-            if (cudaMalloc(&d_sh,  static_cast<size_t>(T_m) * D_m * 2) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_sh,  static_cast<size_t>(T_m) * D_m * 2) != cudaSuccess ||
                 cudaMalloc(&d_rt,  static_cast<size_t>(T_m) * D_loc * 2) != cudaSuccess ||
                 cudaMalloc(&d_res, static_cast<size_t>(T_m) * D_m * 2) != cudaSuccess ||
                 cudaMalloc(&d_w,   static_cast<size_t>(D_m) * 2) != cudaSuccess ||
-                cudaMalloc(&d_o,   static_cast<size_t>(T_m) * D_m * 2) != cudaSuccess) {
+                cudaMalloc(&d_o,   static_cast<size_t>(T_m) * D_m * 2) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<__nv_bfloat16> h_sh(T_m * D_m, __float2bfloat16(0.5f));
@@ -1257,14 +1411,14 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (h2) Round 6: Fused MTP AR + (optional residual add) + RMSNorm (DO_ADD_RES=true & false)
-        if (test_ok) {
+        if (proceed(test_ok)) {
             const int T_r = 2, D_r = 1536;
             __nv_bfloat16 *d_in = nullptr, *d_res = nullptr, *d_w = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
-            if (cudaMalloc(&d_in,  static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_in,  static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess ||
                 cudaMalloc(&d_res, static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess ||
                 cudaMalloc(&d_w,   static_cast<size_t>(D_r) * 2) != cudaSuccess ||
                 cudaMalloc(&d_o1,  static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess ||
-                cudaMalloc(&d_o2,  static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess) {
+                cudaMalloc(&d_o2,  static_cast<size_t>(T_r) * D_r * 2) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<__nv_bfloat16> h_in(T_r * D_r, __float2bfloat16(0.5f));
@@ -1300,16 +1454,16 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (h3) Round 7 Bet B: Sequence-Parallel DSA Top-K AllGather (uint16_t & int32_t modes, unequal tails + -1 sentinels)
-        if (test_ok && world == 4) {
+        if (proceed(test_ok) && world == 4) {
             constexpr int TOPK_T = 2048;
-            for (int mode = 0; mode < 2 && test_ok; ++mode) {
+            for (int mode = 0; mode < 2 && proceed(test_ok); ++mode) {
                 const bool use_u16 = (mode == 0);
                 const int T_sp = use_u16 ? 2500 : 1200; // tests full 2048 group + unequal tail (and multi-wave for i32!)
                 std::vector<int> seg_offs, seg_lens;
                 std::vector<DsaSpRound> rounds;
                 build_dsa_sp_plan(T_sp, rank, use_u16, seg_offs, seg_lens, rounds);
                 int32_t* d_tk = nullptr;
-                if (cudaMalloc(&d_tk, static_cast<size_t>(T_sp) * TOPK_T * sizeof(int32_t)) != cudaSuccess) {
+                if (allocation_failed(cudaMalloc(&d_tk, static_cast<size_t>(T_sp) * TOPK_T * sizeof(int32_t)) != cudaSuccess)) {
                     test_ok = false;
                 } else {
                     std::vector<int32_t> h_tk(static_cast<size_t>(T_sp) * TOPK_T, -999);
@@ -1345,26 +1499,26 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
                             test_ok = false;
                         }
                     }
-                    cudaFree(d_tk);
                 }
+                if (d_tk) cudaFree(d_tk);
             }
         }
 
         // (i) P4 Distributed Global Max + Draft AllGather + Verify Gather over live ConnectX-7 mesh!
-        if (test_ok) {
+        if (proceed(test_ok)) {
             const int T_p4 = 2, C_p4 = 16384;
             float* d_tm = nullptr; int32_t* d_ta = nullptr;
             RdmaSparsePair* d_lp = nullptr;
             int32_t *d_lc = nullptr, *d_ps = nullptr, *d_aids = nullptr, *d_acnt = nullptr;
             double* d_aprb = nullptr;
-            if (cudaMalloc(&d_tm, T_p4 * 64 * sizeof(float)) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_tm, T_p4 * 64 * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_ta, T_p4 * 64 * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_lp, T_p4 * 16 * sizeof(RdmaSparsePair)) != cudaSuccess ||
                 cudaMalloc(&d_lc, T_p4 * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_ps, T_p4 * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_aids, T_p4 * 4096 * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc(&d_aprb, T_p4 * 4096 * sizeof(double)) != cudaSuccess ||
-                cudaMalloc(&d_acnt, T_p4 * sizeof(int32_t)) != cudaSuccess) {
+                cudaMalloc(&d_acnt, T_p4 * sizeof(int32_t)) != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<float> h_l(static_cast<size_t>(T_p4) * C_p4, -3.0f);
@@ -1411,13 +1565,13 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         }
 
         // (j) Fused AG + RMSNorm (sharded mtp_linear [T, 1408] -> [T, 5632] + RMSNorm)
-        if (test_ok && (5632 % (world * 8) == 0)) {
+        if (proceed(test_ok) && (5632 % (world * 8) == 0)) {
             const int T_ag = 2, D_ag = 5632, D_loc = D_ag / world;
             __nv_bfloat16 *d_loc = nullptr, *d_full = nullptr, *d_w = nullptr, *d_norm = nullptr;
-            if (cudaMalloc(&d_loc,  static_cast<size_t>(T_ag) * D_loc * 2) != cudaSuccess ||
+            if (allocation_failed(cudaMalloc(&d_loc,  static_cast<size_t>(T_ag) * D_loc * 2) != cudaSuccess ||
                 cudaMalloc(&d_full, static_cast<size_t>(T_ag) * D_ag * 2)  != cudaSuccess ||
                 cudaMalloc(&d_w,    static_cast<size_t>(D_ag) * 2)         != cudaSuccess ||
-                cudaMalloc(&d_norm, static_cast<size_t>(T_ag) * D_ag * 2)  != cudaSuccess) {
+                cudaMalloc(&d_norm, static_cast<size_t>(T_ag) * D_ag * 2)  != cudaSuccess)) {
                 test_ok = false;
             } else {
                 std::vector<__nv_bfloat16> h_loc(T_ag * D_loc);
@@ -1470,7 +1624,7 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
         if (d_gin)  cudaFree(d_gin);
         if (d_gout) cudaFree(d_gout);
         if (st)     cudaStreamDestroy(st);
-        if (rank == 0) std::fprintf(stderr, "[rdma] Self-test failed on >=1 rank; unanimously falling back to NCCL.\n");
+        if (rank == 0) std::fprintf(stderr, "[rdma] Self-test failed on >=1 rank.\n");
         shutdown();
         return false;
     }
@@ -1513,8 +1667,9 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     {
         const size_t n_rsag = 4096ULL * 5632ULL; // 46.1 MiB BF16 (exact Flash 4K prefill AR!)
         __nv_bfloat16 *d_rin = nullptr, *d_rout = nullptr;
-        if (cudaMalloc(&d_rin, n_rsag * sizeof(__nv_bfloat16)) == cudaSuccess &&
-            cudaMalloc(&d_rout, n_rsag * sizeof(__nv_bfloat16)) == cudaSuccess) {
+        bool allocated = cudaMalloc(&d_rin, n_rsag * sizeof(__nv_bfloat16)) == cudaSuccess &&
+                         cudaMalloc(&d_rout, n_rsag * sizeof(__nv_bfloat16)) == cudaSuccess;
+        if (proceed(allocated)) {
             cudaMemsetAsync(d_rin, 0, n_rsag * sizeof(__nv_bfloat16), st);
             for (int it = 0; it < 2; ++it) launch_rdma_allreduce_bf16_rs_ag(impl_->dev, d_rin, d_rout, n_rsag, st);
             cudaStreamSynchronize(st);
@@ -1556,9 +1711,9 @@ bool RdmaMesh::init(int world, int rank, const std::vector<int>& worker_fds, int
     cudaStreamDestroy(st);
 
     impl_->active = true;
-    std::printf("[rdma] Rank %d/%d Direct ConnectX-7 Full-Mesh RDMA ACTIVE (%d rail%s: %s%s%s, GID=%d, td=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
+    std::printf("[rdma] Rank %d/%d Direct ConnectX-7 %s RDMA ACTIVE (%d rail%s: %s%s%s, GID=%d, td=%d, dual>=%uKiB, slab=%.1f MiB HOST_NUMA) | "
                 "11 KiB AR = %.1f us, 44 KiB AR = %.1f us, 128 KiB AR = %.1f us, 46 MiB RS+AG = %.1f GB/s (128r=%.1f GB/s) algbw (all verified)\n",
-                rank, world, common_rails, common_rails > 1 ? "s" : "",
+                rank, world, ring() ? "Ring" : "Full-Mesh", common_rails, common_rails > 1 ? "s" : "",
                 impl_->rails[0].dev_name.c_str(),
                 common_rails > 1 ? "+" : "",
                 common_rails > 1 ? impl_->rails[1].dev_name.c_str() : "",
