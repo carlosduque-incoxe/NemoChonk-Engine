@@ -119,18 +119,15 @@ tp4_check_memory() {
 node_inventory() {
   local n dev hca cidr want idx f u
   echo "default $(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
-  if [[ -n "${1:-}" ]]; then
-    ip -o -4 route get "$1" >/dev/null 2>&1 && echo "master ok" || echo "master none"
-    f="$(ip -o -4 addr show | awk -v a="$1" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}')"
-    [[ -n "${f}" ]] || f="$(ip -o -4 route get "$1" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
-    if [[ -z "${f}" ]]; then
-      echo "bootdev - none"
-    elif [[ -d "/sys/class/net/${f}/wireless" ]]; then
-      echo "bootdev ${f} wireless"
-    else
-      echo "bootdev ${f} $(cat "/sys/class/net/${f}/speed" 2>/dev/null || echo 0)"
-    fi
-  fi
+  # Avoid container bridges and the point-to-point interfaces when choosing
+  # the management LAN. Prefer the actual SSH source if shared by all workers.
+  [[ -z "${SSH_CONNECTION:-}" ]] || echo "ssh ${SSH_CONNECTION%% *}"
+  while read -r _ dev _ cidr _; do
+    case "${dev}" in
+      lo|docker*|br-*|veth*|virbr*|cni*|flannel*|tun*|tap*) continue ;;
+    esac
+    [[ -d "/sys/class/net/${dev}/device/infiniband" ]] || echo "lan ${dev} ${cidr}"
+  done < <(ip -o -4 addr show scope global)
   for n in $(for n in /sys/class/net/*; do
                [[ -d "${n}/device/infiniband" ]] || continue
                u="$(ls "${n}/device/infiniband_verbs" 2>/dev/null | head -n 1)"
@@ -157,20 +154,45 @@ node_inventory() {
   done
 }
 
+node_route() {
+  local f
+  if [[ -n "${1:-}" ]]; then
+    ip -o -4 route get "$1" >/dev/null 2>&1 && echo "master ok" || echo "master none"
+    f="$(ip -o -4 addr show | awk -v a="$1" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}')"
+    [[ -n "${f}" ]] || f="$(ip -o -4 route get "$1" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+    if [[ -z "${f}" ]]; then
+      echo "bootdev - none"
+    elif [[ -d "/sys/class/net/${f}/wireless" ]]; then
+      echo "bootdev ${f} wireless"
+    else
+      echo "bootdev ${f} $(cat "/sys/class/net/${f}/speed" 2>/dev/null || echo 0)"
+    fi
+  fi
+  if [[ -n "${2:-}" ]]; then
+    ip -o -4 route get "$2" | awk '{for (i=1; i<NF; ++i) if ($i=="src") print "client", $(i+1)}'
+  fi
+}
+
 pair_links() {
   python3 -c '
 import ipaddress, sys
-nodes, default = {}, {}
+nodes, default, lan, ssh = {}, {}, {}, {}
 for line in sys.stdin:
     f = line.split()
     if len(f) == 3 and f[1] == "default":
         default[int(f[0])] = f[2]
+    elif len(f) == 4 and f[1] == "lan":
+        lan.setdefault(int(f[0]), []).append((f[2], ipaddress.ip_interface(f[3])))
+    elif len(f) == 3 and f[1] == "ssh":
+        ssh[int(f[0])] = f[2]
     elif len(f) == 5:
         nodes.setdefault(int(f[0]), []).append((f[1], f[2], ipaddress.ip_interface(f[3]), f[4]))
 ranks = [int(x) for x in sys.argv[1:]]
 linked = lambda e, others: any(e[2].network == o[2].network for o in others)
+degree = []
 for r in ranks:
     used = set()
+    neighbors = 0
     for s in ranks:
         if s == r:
             continue
@@ -179,67 +201,43 @@ for r in ranks:
             if r < s:
                 print("missing", r, s)
             continue
+        neighbors += 1
         used.update(id(e) for e in mine)
         if r == 0:
             print("peer", s, min(o[2].ip for o in nodes[s] if linked(o, mine)))
+    degree.append(neighbors)
     hcas, gids = [], set()
     for e in nodes.get(r, []):
         if id(e) in used and e[1] not in hcas:
             hcas.append(e[1]); gids.add(e[3])
     print("rank", r, default.get(r) or "-", ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
-' "$@"
-}
-
-pick_master_addr() {
-  python3 -c '
-import ipaddress, sys
-want = set(sys.argv[1:])
-r0, workers = [], {w: [] for w in want}
-for line in sys.stdin:
-    f = line.split()
-    if len(f) != 5 or not f[0].isdigit():
-        continue
-    try:
-        e = ipaddress.ip_interface(f[3])
-    except ValueError:
-        continue
-    if f[0] == "0":
-        r0.append(e)
-    elif f[0] in workers:
-        workers[f[0]].append(e)
-for e in r0:
-    if all(any(e.network == o.network for o in workers[w]) for w in want):
-        print(e.ip)
-        break
+if degree == [2] * 4:
+    print("topo ring")
+    candidates = []
+    for dev, addr in lan.get(0, []):
+        by_ssh = all(ssh.get(w) == str(addr.ip) for w in ranks[1:])
+        if by_ssh or all(any(addr.network == e.network for _, e in lan.get(w, [])) for w in ranks[1:]):
+            candidates.append((not by_ssh, dev != default.get(0), addr.ip))
+    if candidates:
+        print("master", min(candidates)[2])
+elif all(d == len(ranks) - 1 for d in degree):
+    print("topo mesh")
+    for e in nodes.get(0, []):
+        if all(linked(e, nodes.get(w, [])) for w in ranks[1:]):
+            print("master", e[2].ip)
+            break
 ' "$@"
 }
 
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
 
 tp4_detect_links() {
-  local i r kind a b c d pairs missing="" peer picked
+  local i r kind a b c d pairs missing="" peer picked="" topology="" route server
   local -a inv=()
-
-  if ! ip -o -4 addr show | awk '{ split($4, x, "/"); print x[1] }' | grep -qxF "${MASTER_ADDR}"; then
-    if [[ "${MASTER_ADDR_DEFAULT:-0}" == "1" ]]; then
-      picked="$({
-        node_inventory | sed 's/^/0 /'
-        for i in $(worker_ids); do wfn_n "${i}" node_inventory -- node_inventory | sed "s/^/${i} /"; done
-      } | pick_master_addr $(worker_ids))"
-      [[ -n "${picked}" ]] || die "Default MASTER_ADDR=${MASTER_ADDR} is not local and no shared CX7 subnet with $(active_workers ', ') was found."
-      warn "Default MASTER_ADDR=${MASTER_ADDR} is not local on $(hostname); using shared CX7 address ${picked}."
-      MASTER_ADDR="${picked}"
-    else
-      die "MASTER_ADDR=${MASTER_ADDR} is not an address of $(hostname). Set MASTER_ADDR to this Spark's CX7 IP."
-    fi
-  fi
-
-  inv[0]="$(node_inventory "${MASTER_ADDR}")"
+  inv[0]="$(node_inventory)"
   for i in $(worker_ids); do
-    inv[i]="$(wfn_n "${i}" node_inventory -- "node_inventory $(printf '%q' "${MASTER_ADDR}")")" \
+    inv[i]="$(wfn_n "${i}" node_inventory -- node_inventory)" \
       || die "Could not inspect ConnectX-7 links on rank ${i} ($(whost "${i}"))."
-    [[ "${inv[i]}" != *'master none'* ]] \
-      || die "Rank ${i} ($(whost "${i}")) has no route to MASTER_ADDR=${MASTER_ADDR}."
   done
 
   pairs="$(for r in $(seq 0 $(( TP - 1 ))); do sed "s/^/${r} /" <<< "${inv[r]}"; done | pair_links $(seq 0 $(( TP - 1 ))))" \
@@ -247,6 +245,8 @@ tp4_detect_links() {
 
   while read -r kind a b c d; do
     case "${kind}" in
+      topo) topology="${a}" ;;
+      master) picked="${a}" ;;
       rank)
         NODE_DEV[a]="${SOCKET_IFNAME:-${b}}"
         NODE_HCAS[a]="${c}"
@@ -262,24 +262,60 @@ tp4_detect_links() {
     esac
   done <<< "${pairs}"
 
-  [[ -z "${missing}" ]] || die "Missing shared ConnectX-7 RoCE subnet between rank pairs:${missing}"
+  [[ -n "${topology}" ]] || die "Unsupported RoCE fabric. Missing rank pairs:${missing}"
+  [[ "${NC_RDMA_TOPO}" == auto || "${NC_RDMA_TOPO}" == "${topology}" ]] \
+    || die "NC_RDMA_TOPO=${NC_RDMA_TOPO} conflicts with detected ${topology} fabric."
+  NC_RDMA_TOPO="${topology}"
+  if [[ "${topology}" == ring && "${NC_RDMA_MESH:-1}" == 0 ]]; then
+    die "Ring requires native RDMA. Unset NC_RDMA_MESH=0."
+  fi
+  if [[ "${MASTER_ADDR_DEFAULT}" == 1 ]] && { [[ "${topology}" == ring ]] ||
+      ! ip -o -4 addr show | awk '{ split($4,x,"/"); print x[1] }' | grep -qxF "${MASTER_ADDR}"; }; then
+    [[ -n "${picked}" ]] || die "No shared control network found. Set MASTER_ADDR to rank 0's reachable IPv4 address."
+    MASTER_ADDR="${picked}"
+  fi
+  ip -o -4 addr show | awk '{ split($4,x,"/"); print x[1] }' | grep -qxF "${MASTER_ADDR}" \
+    || die "MASTER_ADDR=${MASTER_ADDR} is not local to rank 0."
+  log "Detected ${topology} fabric, MASTER_ADDR=${MASTER_ADDR}"
 
   local dev speed
   for r in $(seq 0 $(( TP - 1 ))); do
-    read -r _ dev speed < <(grep '^bootdev ' <<< "${inv[r]}" || echo "bootdev - none")
+    if (( r == 0 )); then
+      route="$(node_route "${MASTER_ADDR}")"
+    else
+      server=""
+      if [[ "${topology}" == ring ]]; then
+        LINK_HEAD_ADDR[r]="${MASTER_ADDR}"
+        if [[ "${WORKER_WEIGHTS}" == nfs ]]; then server="$(tp4_nfs_server "${r}")"; fi
+      fi
+      route="$(wfn_n "${r}" node_route -- "node_route $(printf '%q %q' "${MASTER_ADDR}" "${server}")")" \
+        || die "Could not inspect routes on rank ${r}."
+      if [[ -n "${server}" ]]; then
+        LINK_WORKER_ADDR[r]="$(awk '/^client /{print $2; exit}' <<< "${route}")"
+        [[ -n "${LINK_WORKER_ADDR[r]}" ]] || die "Rank ${r} has no route to NFS server ${server}."
+      fi
+    fi
+    [[ "${route}" == *'master ok'* ]] || die "Rank ${r} has no route to MASTER_ADDR=${MASTER_ADDR}."
+    read -r _ dev speed < <(grep '^bootdev ' <<< "${route}" || echo "bootdev - none")
     [[ "${dev}" != "-" ]] || die "Rank ${r} has no interface toward MASTER_ADDR=${MASTER_ADDR}."
+    if [[ "${topology}" == ring ]]; then
+      NODE_DEV[r]="${dev}"
+      continue
+    fi
     [[ "${speed}" != "wireless" ]] || die "Rank ${r} reaches MASTER_ADDR=${MASTER_ADDR} over Wi-Fi (${dev}); use CX7."
     [[ "${speed}" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) \
       || die "Rank ${r} route to MASTER_ADDR=${MASTER_ADDR} is ${dev} at ${speed} Mb/s."
     NODE_DEV[r]="${SOCKET_IFNAME:-${dev}}"
   done
 
-  for i in $(worker_ids); do
-    peer="${LINK_WORKER_ADDR[i]:-}"
-    [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
-    LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
-    [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
-  done
+  if [[ "${topology}" == mesh ]]; then
+    for i in $(worker_ids); do
+      peer="${LINK_WORKER_ADDR[i]:-}"
+      [[ -n "${peer}" ]] || peer="$(getent ahostsv4 "$(whost "${i}")" | awk 'NR==1{print $1}')"
+      LINK_HEAD_ADDR[i]="$(ip -o -4 route get "${peer}" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1)"
+      [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from $(hostname) to ${peer} (rank ${i})."
+    done
+  fi
 
   for r in $(seq 0 $(( TP - 1 ))); do
     [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != "-" ]] || die "Rank ${r} has no bootstrap interface."
@@ -628,23 +664,28 @@ tp4_rank_env() {
     -e "NC_TP_RANK=${r}"
     -e "NC_TP_MASTER=${MASTER_ADDR}"
     -e "NC_TP_MASTER_PORT=${MASTER_PORT}"
-    -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
-    -e "NCCL_IB_DISABLE=0"
-    -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
-    -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
-    -e "NCCL_P2P_DISABLE=1"
-    -e "NCCL_SHM_DISABLE=1"
-    -e "NCCL_RUNTIME_CONNECT=1"
-    -e "NCCL_CUMEM_ENABLE=1"
-    -e "NCCL_CUMEM_HOST_ENABLE=0"
-    -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
-    -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
+    -e "NC_RDMA_TOPO=${NC_RDMA_TOPO}"
   )
-  if [[ -n "${NODE_GID[r]:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
-  fi
-  if [[ -n "${NCCL_PROTO:-}" ]]; then
-    RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+  if [[ "${NC_RDMA_TOPO}" == mesh ]]; then
+    RANK_ENV+=(
+      -e "NCCL_COMM_ID=${MASTER_ADDR}:${NCCL_PORT}"
+      -e "NCCL_IB_DISABLE=0"
+      -e "NCCL_IB_HCA=${NODE_HCAS[r]}"
+      -e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}"
+      -e "NCCL_P2P_DISABLE=1"
+      -e "NCCL_SHM_DISABLE=1"
+      -e "NCCL_RUNTIME_CONNECT=1"
+      -e "NCCL_CUMEM_ENABLE=1"
+      -e "NCCL_CUMEM_HOST_ENABLE=0"
+      -e "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
+      -e "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
+    )
+    if [[ -n "${NODE_GID[r]:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
+    fi
+    if [[ -n "${NCCL_PROTO:-}" ]]; then
+      RANK_ENV+=(-e "NCCL_PROTO=${NCCL_PROTO}")
+    fi
   fi
   for var in "${NC_FORWARD_ENV_VARS[@]}"; do
     if [[ -n "${!var:-}" ]]; then
