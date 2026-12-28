@@ -169,7 +169,7 @@ WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-${MODEL_DIR}}"
 NFS_DOCKER="${NFS_DOCKER:-auto}"                 # auto | 1 | 0
 NFS_DOCKER_IMAGE="${NFS_DOCKER_IMAGE:-nemochonk-nfsd:local}"
 NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-nemochonk-flash-tp4-nfs}"
-NFS_SERVER="${NFS_SERVER:-}"                     # empty -> auto-detected spark5 CX7 IP (10.80.0.5)
+NFS_SERVER="${NFS_SERVER:-}"                     # empty -> detected control address
 NFS_PORT="${NFS_PORT:-2052}"
 NFS_EXPORT_ID="${NFS_EXPORT_ID:-152}"
 NFS_MODEL_PATH="${NFS_MODEL_PATH:-${MODEL_DIR}}"
@@ -180,7 +180,9 @@ NFS_OPTS="${NFS_OPTS:-ro,nfsvers=4.2,port=${NFS_PORT},rsize=1048576,wsize=104857
 TP4_PIN_WEIGHTS="${TP4_PIN_WEIGHTS:-1}"          # Keep a tiny sleep container holding the NFS volume (stable st_dev)
 TP4_PIN_IMAGE="${TP4_PIN_IMAGE:-alpine:latest}"
 
-# 6. ConnectX-7 RoCE v2 / NCCL fabric
+# 6. ConnectX-7 RoCE v2 fabric. A switchless ring uses the management LAN
+# for TCP and NFS. Retain the switched cluster's preferred address below.
+NC_RDMA_TOPO="${NC_RDMA_TOPO:-auto}"           # auto | mesh | ring
 if [[ -z "${MASTER_ADDR:-}" ]]; then
   MASTER_ADDR="10.80.0.5"
   MASTER_ADDR_DEFAULT=1
